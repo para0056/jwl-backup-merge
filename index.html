@@ -392,6 +392,37 @@
       word-break: break-all;
     }
 
+    .dz-meta {
+      font-size: 0.75rem;
+      color: var(--teal-dk);
+      line-height: 1.6;
+    }
+
+    .dz-format {
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: var(--warm-100);
+      color: var(--muted);
+    }
+
+    .dz-format.new {
+      background: var(--teal);
+      color: white;
+    }
+
+    /* ── Backup format notice ── */
+    #formatNotice {
+      display: none;
+      margin-top: 12px;
+      margin-bottom: 0;
+    }
+
+    #formatNotice.show {
+      display: block;
+    }
+
     /* ── Tip box ── */
     .tip {
       background: var(--tip-bg);
@@ -637,6 +668,7 @@
           <span class="dz-hint" id="h2">Tap or drop a .jwlibrary file here</span>
         </div>
       </div>
+      <div class="tip" id="formatNotice" role="status"></div>
     </div>
 
     <div class="tip">
@@ -714,24 +746,76 @@
       });
     }
 
+    // The January 2027 JW Library update kept schema version 16 but changed the
+    // backup layout. The manifest's own "version" went from 1 to 2.
+    const NEW_FORMAT = 2;
+    const HINT = 'Tap or drop a .jwlibrary file here';
+
+    // JW Library can write a UTC offset as -0500. Safari may reject that form, so use -05:00.
+    function parseTime(t) { return Date.parse(String(t).replace(/([+-]\d\d)(\d\d)$/, '$1:$2')); }
+
+    function readManifest(zip) {
+      if (!zip['manifest.json']) throw new Error('This is not a JW Library backup.');
+      const m = JSON.parse(new TextDecoder().decode(zip['manifest.json']));
+      if (!m.userDataBackup) throw new Error('This is not a JW Library backup.');
+      if ((m.version ?? 1) > NEW_FORMAT) throw new Error('This backup is from a newer JW Library version that this tool does not support yet.');
+      return m;
+    }
+
+    function el(cls, text) {
+      const e = document.createElement('span');
+      e.className = cls; e.textContent = text;
+      return e;
+    }
+
     async function handleFile(num, file) {
       const dz = document.getElementById(`dz${num}`);
       const hint = document.getElementById(`h${num}`);
       try {
-        files[num] = { name: file.name, data: await readBytes(file) };
-        const manifest = JSON.parse(new TextDecoder().decode(fflate.unzipSync(files[num].data)['manifest.json']));
+        const data = await readBytes(file);
+        // Only the manifest is needed here, so don't unpack the whole archive.
+        const manifest = readManifest(fflate.unzipSync(data, { filter: f => f.name === 'manifest.json' }));
         const ub = manifest.userDataBackup;
-        const date = new Date(ub.lastModifiedDate).toLocaleDateString(undefined, {dateStyle: 'medium'});
+        const isNew = (manifest.version ?? 1) >= NEW_FORMAT;
+        files[num] = { name: file.name, data, isNew, device: ub.deviceName };
+        const date = new Date(parseTime(ub.lastModifiedDate)).toLocaleDateString(undefined, { dateStyle: 'medium' });
         dz.classList.add('loaded');
-        hint.innerHTML = `
-  <span class="dz-file">✓ ${file.name}</span>
-  <span style="font-size:0.75rem;color:var(--teal-dk);margin-top:4px;">
-    ${ub.deviceName} &nbsp;·&nbsp; Schema v${ub.schemaVersion}<br>${date}
-  </span>`;
-        checkReady();
+        hint.replaceChildren(
+          el('dz-file', `✓ ${file.name}`), document.createElement('br'),
+          el('dz-meta', `${ub.deviceName} · ${date}`), document.createElement('br'),
+          el(`dz-format${isNew ? ' new' : ''}`, isNew ? 'January 2027 update' : 'Before January 2027 update'));
       } catch (e) {
+        files[num] = null;
+        dz.classList.remove('loaded');
+        hint.textContent = HINT;
         showLog(`<span class="c-err">Couldn't read that file: ${e.message}</span>`);
       }
+      updateFormatNotice();
+      checkReady();
+    }
+
+    // Tell the user when one or both backups come from the updated app.
+    function updateFormatNotice() {
+      const box = document.getElementById('formatNotice');
+      const [a, b] = [files[1], files[2]];
+      let title = '', text = '';
+      if (a && b && a.isNew && b.isNew) {
+        title = 'Both backups are from the January 2027 JW Library update.';
+        text = 'Your merged file will use the new format. Restore it only on devices that have the updated app.';
+      } else if (a && b && (a.isNew || b.isNew)) {
+        const [n, o] = a.isNew ? ['main device', 'other device'] : ['other device', 'main device'];
+        title = 'Only one of these backups is from the January 2027 JW Library update.';
+        text = `The backup from your ${n} is from the updated app. The backup from your ${o} is from before the update. ` +
+          'Your merged file will use the new format, so restore it only on devices that have the updated app. ' +
+          `The safest way is to update JW Library on your ${o} first, make a new backup there, and use that file here instead.`;
+      } else if (a?.isNew || b?.isNew) {
+        title = 'This backup is from the January 2027 JW Library update.';
+        text = 'Your merged file will use the new format.';
+      }
+      const strong = document.createElement('strong');
+      strong.textContent = title;
+      box.replaceChildren(strong, ` ${text}`);
+      box.classList.toggle('show', !!title);
     }
 
     [1, 2].forEach(n => {
@@ -749,7 +833,7 @@
     function checkReady() {
       const ready = !!(files[1] && files[2] && SQL);
       document.getElementById('mergeBtn').disabled = !ready;
-      if (ready) document.getElementById('step2num').classList.add('active');
+      document.getElementById('step2num').classList.toggle('active', ready);
     }
 
     // ── log helpers ────────────────────────────────────────────────────────
@@ -788,7 +872,7 @@
 
         showLog('<span class="c-acc">Merging everything together…</span>');
         logDiv();
-        merger.run();
+        await merger.run();
         logDiv();
 
         showLog('<span class="c-acc">Building your new backup file…</span>');
@@ -798,7 +882,7 @@
 
         document.getElementById('dlBtn').href = url;
         document.getElementById('dlMeta').textContent =
-          `${(blob.size / 1024).toFixed(0)} KB · merged ${new Date().toLocaleString()}`;
+          `${(blob.size / 1024).toFixed(0)} KB · merged ${new Date().toLocaleString()}${merger.isNew ? ' · January 2027 format' : ''}`;
         document.getElementById('dlSection').classList.add('show');
         document.getElementById('dlSection').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
@@ -819,8 +903,8 @@
     // ══════════════════════════════════════════════════════════════════════
     class JWLMerger {
       constructor(SQL, zip1, zip2) {
-        this.m1 = JSON.parse(new TextDecoder().decode(zip1['manifest.json']));
-        this.m2 = JSON.parse(new TextDecoder().decode(zip2['manifest.json']));
+        this.m1 = readManifest(zip1);
+        this.m2 = readManifest(zip2);
         this.db1 = new SQL.Database(zip1[this.m1.userDataBackup.databaseName]);
         this.db2 = new SQL.Database(zip2[this.m2.userDataBackup.databaseName]);
         this.out = new SQL.Database();
@@ -829,6 +913,13 @@
         this.loc = new Map(); this.um = new Map(); this.note = new Map();
         this.tag = new Map(); this.media = new Map(); this.pl = new Map();
         this.plmk = new Map(); this.umWin = new Map();
+        this.path = new Map();   // old media path per source → path in the merged file
+        // If either backup is from the updated app, the output uses the new format.
+        // The "template" backup supplies the schema, triggers and migration rows.
+        this.new1 = (this.m1.version ?? 1) >= NEW_FORMAT;
+        this.new2 = (this.m2.version ?? 1) >= NEW_FORMAT;
+        this.isNew = this.new1 || this.new2;
+        this.template = this.isNew && !this.new1 ? this.db2 : this.db1;
         this.onLog = null;
       }
 
@@ -854,7 +945,7 @@
       }
 
       copySchema() {
-        const r = this.db1.exec("SELECT sql FROM sqlite_master WHERE type IN ('table','index') AND sql IS NOT NULL ORDER BY rootpage");
+        const r = this.template.exec("SELECT sql FROM sqlite_master WHERE type IN ('table','index') AND sql IS NOT NULL ORDER BY rootpage");
         if (!r.length) return;
         for (const [sql] of r[0].values) try { this.out.run(sql); } catch { }
       }
@@ -873,9 +964,10 @@
       // Run this AFTER all inserts: one trigger blocks INSERT INTO LastModified,
       // and the others would overwrite LastModified with the merge time.
       // Take the union from both files, because a file from an older merge has none.
+      // The template goes first, so its version of a trigger wins.
       copyTriggers() {
         const seen = new Set(); let n = 0;
-        for (const db of [this.db1, this.db2]) {
+        for (const db of this.template === this.db1 ? [this.db1, this.db2] : [this.db2, this.db1]) {
           const r = db.exec("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL");
           if (!r.length) continue;
           for (const [name, sql] of r[0].values) {
@@ -887,11 +979,25 @@
         return n;
       }
 
-      run() {
+      // The updated app checks the checksum of its migrations when it opens a
+      // database. Two different sets can't both be right for the merged file.
+      checkMigrations() {
+        if (!this.new1 || !this.new2) return;
+        const sig = db => this.rows(db, '_sqlx_migrations')
+          .map(r => `${r.version}:${this.hex(r.checksum)}`).sort().join();
+        if (sig(this.db1) !== sig(this.db2)) throw new Error('These two backups are from different builds of the updated JW Library app. Please update JW Library on both devices and make new backups before merging.');
+      }
+
+      hex(bytes) { return Array.from(bytes ?? []).map(b => b.toString(16).padStart(2, '0')).join(''); }
+      async sha256(data) { return this.hex(new Uint8Array(await crypto.subtle.digest('SHA-256', data))); }
+
+      async run() {
         const v1 = this.dbSchemaVersion(this.db1);
         const v2 = this.dbSchemaVersion(this.db2);
         this.schemaVersion = Math.max(v1, v2);
         if (v1 && v2 && v1 !== v2) throw new Error(`These two backups are from different app versions (${v1} vs ${v2}). Please update JW Library on both devices and make new backups before merging.`);
+        this.checkMigrations();
+        await this.hashUnlistedThumbnails();
         this.copySchema();
 
         const steps = [
@@ -921,36 +1027,106 @@
         this.copyExtraFiles();
       }
 
+      // Identity of a location. The new app's unique index (IX_Location_Key)
+      // ignores case and treats NULL and '' as equal, but keeps NULL and 0 apart.
+      locationKey(r) {
+        if (!this.isNew) return JSON.stringify([r.KeySymbol, r.MepsLanguage, r.BookNumber, r.ChapterNumber, r.DocumentId, r.Track, r.IssueTagNumber, r.Type, r.Specialty, r.Edition]);
+        const t = v => String(v ?? '').replace(/[A-Z]/g, c => c.toLowerCase());
+        return JSON.stringify([t(r.KeySymbol), r.MepsLanguage ?? '', r.BookNumber ?? '', r.ChapterNumber ?? '', r.DocumentId ?? '', r.Track ?? '', r.IssueTagNumber, r.Type, t(r.Specialty), t(r.Edition)]);
+      }
+
+      // The updated app writes '?UNKNOWN?' in Specialty and Edition when it upgrades
+      // a location, where older backups have NULL. This key treats both as "not set".
+      looseLocationKey(r) {
+        const u = v => v === '?UNKNOWN?' ? null : v;
+        return this.locationKey({ ...r, Specialty: u(r.Specialty), Edition: u(r.Edition) });
+      }
+
       mergeLocations() {
-        const keyId = new Map(); let nxt = 1;
-        for (const [s, db] of [['1', this.db1], ['2', this.db2]])
-          for (const r of this.rows(db, 'Location')) {
-            const k = JSON.stringify([r.KeySymbol, r.MepsLanguage, r.BookNumber, r.ChapterNumber, r.DocumentId, r.Track, r.IssueTagNumber, r.Type, r.Specialty, r.Edition]);
-            if (!keyId.has(k)) {
-              keyId.set(k, nxt);
-              this.ins('INSERT INTO Location(LocationId,BookNumber,ChapterNumber,DocumentId,Track,IssueTagNumber,KeySymbol,MepsLanguage,Type,Title,Specialty,Edition) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                [nxt, r.BookNumber, r.ChapterNumber, r.DocumentId, r.Track, r.IssueTagNumber, r.KeySymbol, r.MepsLanguage, r.Type, r.Title, r.Specialty, r.Edition]);
-              nxt++;
-            }
-            this.loc.set(this.k(s, r.LocationId), keyId.get(k));
+        const out = [], exact = new Map(), loose = new Map();
+        const add = r => {
+          const o = { ...r }; out.push(o); exact.set(this.locationKey(r), o);
+          const lk = this.looseLocationKey(r);
+          loose.set(lk, [...(loose.get(lk) ?? []), o]);
+          return o;
+        };
+        const rows1 = this.rows(this.db1, 'Location'), rows2 = this.rows(this.db2, 'Location');
+        const placed = [];
+        for (const r of rows1) placed.push(['1', r, exact.get(this.locationKey(r)) ?? add(r)]);
+        // Exact matches first. Then pair a '?UNKNOWN?' location with its NULL twin in
+        // the other backup, but only if that is the single candidate and still free.
+        // Two locations of one backup are never joined this way.
+        const taken = new Set(), rest = [];
+        for (const r of rows2) {
+          const o = exact.get(this.locationKey(r));
+          if (o) { taken.add(o); placed.push(['2', r, o]); } else rest.push(r);
+        }
+        for (const r of rest) {
+          const c = this.isNew ? (loose.get(this.looseLocationKey(r)) ?? []).filter(o => !taken.has(o)) : [];
+          let o = exact.get(this.locationKey(r));
+          if (!o && c.length === 1) {
+            o = c[0];
+            o.Specialty ??= r.Specialty; o.Edition ??= r.Edition;   // keep the upgraded values
+            exact.set(this.locationKey(r), o);
           }
-        return keyId.size;
+          o ??= add(r);
+          taken.add(o);
+          placed.push(['2', r, o]);
+        }
+        out.forEach((r, i) => {
+          r.newId = i + 1;
+          this.ins('INSERT INTO Location(LocationId,BookNumber,ChapterNumber,DocumentId,Track,IssueTagNumber,KeySymbol,MepsLanguage,Type,Title,Specialty,Edition) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            [r.newId, r.BookNumber, r.ChapterNumber, r.DocumentId, r.Track, r.IssueTagNumber, r.KeySymbol, r.MepsLanguage, r.Type, r.Title, r.Specialty, r.Edition]);
+        });
+        for (const [s, r, o] of placed) this.loc.set(this.k(s, r.LocationId), o.newId);
+        return out.length;
+      }
+
+      // Older app versions wrote SHA-256 without the leading zero of each byte
+      // ("0a" → "a"). Use that short form to compare hashes from either app version.
+      mediaKey(hash) {
+        const h = hash.toLowerCase();
+        return h.length === 64 ? h.replace(/../g, b => b[0] === '0' ? b[1] : b) : h;
+      }
+
+      // The new format keeps media in the "independent-media/" folder.
+      outPath(path) {
+        const name = path.split('/').pop();
+        return this.isNew ? `independent-media/${name}` : name;
+      }
+
+      // A file from an older version of this tool can have playlist thumbnails
+      // with no media record. Hash those files, so they can be linked again.
+      async hashUnlistedThumbnails() {
+        this.thumbHash = new Map();
+        for (const [s, db, zip] of [['1', this.db1, this.zip1], ['2', this.db2, this.zip2]]) {
+          const listed = new Set(this.rows(db, 'IndependentMedia').map(r => r.FilePath));
+          for (const { ThumbnailFilePath: p } of this.rows(db, 'PlaylistItem'))
+            if (p && !listed.has(p) && zip[p]) this.thumbHash.set(this.k(s, p), this.mediaKey(await this.sha256(zip[p])));
+        }
       }
 
       mergeMedia() {
-        const hashId = new Map(); let nxt = 1;
+        const byHash = new Map(), used = new Set(); let nxt = 1;
         for (const [s, db, zip] of [['1', this.db1, this.zip1], ['2', this.db2, this.zip2]])
           for (const r of this.rows(db, 'IndependentMedia')) {
-            if (!hashId.has(r.Hash)) {
-              hashId.set(r.Hash, nxt);
-              if (zip[r.FilePath] && !this.outFiles[r.FilePath]) this.outFiles[r.FilePath] = zip[r.FilePath];
+            const key = this.mediaKey(r.Hash);
+            let m = byHash.get(key);
+            if (!m) {
+              m = { id: nxt++, path: this.outPath(r.FilePath) };
+              // Same file name, different content: give this one its own name.
+              if (used.has(m.path)) m.path = this.outPath(`${crypto.randomUUID().toUpperCase()}${r.FilePath.match(/\.[^./]+$/)?.[0] ?? ''}`);
+              used.add(m.path);
+              byHash.set(key, m);
               this.ins('INSERT INTO IndependentMedia(IndependentMediaId,OriginalFilename,FilePath,MimeType,Hash) VALUES(?,?,?,?,?)',
-                [nxt, r.OriginalFilename, r.FilePath, r.MimeType, r.Hash]);
-              nxt++;
+                [m.id, r.OriginalFilename, m.path, r.MimeType, r.Hash]);
             }
-            this.media.set(this.k(s, r.IndependentMediaId), hashId.get(r.Hash));
+            if (zip[r.FilePath]) this.outFiles[m.path] ??= zip[r.FilePath];
+            this.media.set(this.k(s, r.IndependentMediaId), m.id);
+            this.path.set(this.k(s, r.FilePath), m.path);
           }
-        return hashId.size;
+        for (const [k, h] of this.thumbHash) if (byHash.has(h)) this.path.set(k, byHash.get(h).path);
+        return byHash.size;
       }
 
       mergeTags() {
@@ -999,11 +1175,17 @@
         return nxt - 1;
       }
 
+      // Compare times as dates: the two app versions write them in different styles.
+      time(t) { return parseTime(t) || 0; }
+
+      // The updated app writes note times as 2027-01-01T19:24:09.828Z.
+      noteTime(t) { return this.isNew && this.time(t) ? new Date(this.time(t)).toISOString() : t; }
+
       mergeNotes() {
         const best = new Map();
         for (const [s, db] of [['1', this.db1], ['2', this.db2]])
           for (const r of this.rows(db, 'Note'))
-            if (!best.has(r.Guid) || r.LastModified > best.get(r.Guid).r.LastModified)
+            if (!best.has(r.Guid) || this.time(r.LastModified) > this.time(best.get(r.Guid).r.LastModified))
               best.set(r.Guid, { s, r });
         const gId = new Map(); let nxt = 1;
         for (const [g] of best) gId.set(g, nxt++);
@@ -1012,7 +1194,7 @@
             this.note.set(this.k(s, r.NoteId), gId.get(r.Guid));
         for (const [g, { s: ws, r }] of best)
           this.ins('INSERT INTO Note(NoteId,Guid,UserMarkId,LocationId,Title,Content,LastModified,Created,BlockType,BlockIdentifier) VALUES(?,?,?,?,?,?,?,?,?,?)',
-            [gId.get(g), g, this.rum(ws, r.UserMarkId), this.rloc(ws, r.LocationId), r.Title, r.Content, r.LastModified, r.Created, r.BlockType, r.BlockIdentifier]);
+            [gId.get(g), g, this.rum(ws, r.UserMarkId), this.rloc(ws, r.LocationId), r.Title, r.Content, this.noteTime(r.LastModified), this.noteTime(r.Created), r.BlockType, r.BlockIdentifier]);
         return best.size;
       }
 
@@ -1057,19 +1239,26 @@
 
       mergePlaylistItems() {
         const fpId = new Map(); let nxt = 1;
-        for (const [s, db, zip] of [['1', this.db1, this.zip1], ['2', this.db2, this.zip2]])
+        for (const [s, db] of [['1', this.db1], ['2', this.db2]]) {
+          // What each item plays: part of its identity, so that two items with the
+          // same label but different content stay separate.
+          const plays = new Map();
+          const add = (id, v) => plays.set(id, [...(plays.get(id) ?? []), v]);
+          for (const r of this.rows(db, 'PlaylistItemIndependentMediaMap')) add(r.PlaylistItemId, `m${this.rmdia(s, r.IndependentMediaId)}`);
+          for (const r of this.rows(db, 'PlaylistItemLocationMap')) add(r.PlaylistItemId, `l${this.rloc(s, r.LocationId)}`);
           for (const r of this.rows(db, 'PlaylistItem')) {
-            const fp = JSON.stringify([r.Label, r.StartTrimOffsetTicks, r.EndTrimOffsetTicks, r.Accuracy, r.EndAction, r.ThumbnailFilePath]);
+            // Media files are merged by content, so point the thumbnail at the copy that was kept.
+            const thumb = r.ThumbnailFilePath ? this.path.get(this.k(s, r.ThumbnailFilePath)) ?? null : null;
+            const fp = JSON.stringify([r.Label, r.StartTrimOffsetTicks, r.EndTrimOffsetTicks, r.Accuracy, r.EndAction, thumb, (plays.get(r.PlaylistItemId) ?? []).sort()]);
             if (!fpId.has(fp)) {
               fpId.set(fp, nxt);
-              if (r.ThumbnailFilePath && zip[r.ThumbnailFilePath] && !this.outFiles[r.ThumbnailFilePath])
-                this.outFiles[r.ThumbnailFilePath] = zip[r.ThumbnailFilePath];
               this.ins('INSERT INTO PlaylistItem(PlaylistItemId,Label,StartTrimOffsetTicks,EndTrimOffsetTicks,Accuracy,EndAction,ThumbnailFilePath) VALUES(?,?,?,?,?,?,?)',
-                [nxt, r.Label, r.StartTrimOffsetTicks, r.EndTrimOffsetTicks, r.Accuracy, r.EndAction, r.ThumbnailFilePath]);
+                [nxt, r.Label, r.StartTrimOffsetTicks, r.EndTrimOffsetTicks, r.Accuracy, r.EndAction, thumb]);
               nxt++;
             }
             this.pl.set(this.k(s, r.PlaylistItemId), fpId.get(fp));
           }
+        }
         return fpId.size;
       }
 
@@ -1164,37 +1353,35 @@
       }
 
       mergeLastModified() {
-        const all = [this.db1, this.db2].flatMap(db => this.rows(db, 'LastModified').map(r => r.LastModified)).filter(Boolean).sort();
+        const all = [this.db1, this.db2].flatMap(db => this.rows(db, 'LastModified').map(r => r.LastModified)).filter(Boolean).sort((a, b) => this.time(a) - this.time(b));
         this.ins('INSERT INTO LastModified(LastModified) VALUES(?)', [all.length ? all.pop() : new Date().toISOString()]);
         return 1;
       }
 
+      // Migration rows must match the schema, so copy them from the template only.
       mergeMigrations() {
-        const seen = new Set();
-        for (const db of [this.db1, this.db2])
-          for (const r of this.rows(db, 'grdb_migrations'))
-            if (!seen.has(r.identifier)) {
-              seen.add(r.identifier);
-              this.ins('INSERT INTO grdb_migrations(identifier) VALUES(?)', [r.identifier]);
-            }
-        return seen.size;
+        const table = this.isNew ? '_sqlx_migrations' : 'grdb_migrations';
+        const rows = this.rows(this.template, table);
+        for (const r of rows) {
+          const cols = Object.keys(r);
+          this.ins(`INSERT INTO ${table}(${cols.join()}) VALUES(${cols.map(() => '?').join()})`, Object.values(r));
+        }
+        return rows.length;
       }
 
+      // Media is already in place. The only other file the app adds is its default thumbnail.
       copyExtraFiles() {
-        const skip = new Set(['manifest.json', 'userData.db']);
-        const done = new Set(Object.keys(this.outFiles));
-        for (const zip of [this.zip1, this.zip2])
-          for (const [name, data] of Object.entries(zip))
-            if (!skip.has(name) && !done.has(name)) { this.outFiles[name] = data; done.add(name); }
+        const name = 'default_thumbnail.png';
+        const data = this.zip1[name] ?? this.zip2[name];
+        if (data) this.outFiles[name] = data;
       }
 
       async package(name) {
         const dbData = this.out.export();
-        const hashBuf = await crypto.subtle.digest('SHA-256', dbData);
-        const hash = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
-        const now = new Date().toISOString();
+        const hash = await this.sha256(dbData);
+        const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
         const manifest = {
-          name, version: this.m1.version ?? 1,
+          name, version: this.isNew ? NEW_FORMAT : 1,
           userDataBackup: { deviceName: 'merged', hash, databaseName: 'userData.db', lastModifiedDate: now, schemaVersion: this.schemaVersion },
           type: this.m1.type ?? 0, creationDate: now,
         };
